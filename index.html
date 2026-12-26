@@ -94,6 +94,11 @@ footer{color:var(--dim);font-size:12.5px;line-height:1.6;margin-top:18px}
 @media(max-width:560px){form.paper{grid-template-columns:1fr 1fr}.tile .v{font-size:17px}h1{font-size:24px}}
 @media(min-width:760px){.grid3{grid-template-columns:1fr 1fr 1fr}.two{display:grid;grid-template-columns:1fr 1fr;gap:12px}.two .panel{margin:0}}
 @media(max-height:500px) and (orientation:landscape){h1{font-size:22px}header img{width:38px;height:38px}.verdict{font-size:34px}.ball,.ball img{width:72px;height:72px}}
+.dirow{padding:9px 0;border-bottom:1px dashed rgba(198,168,234,.22)}.dirow:last-child{border-bottom:0}
+.dihead{display:flex;justify-content:space-between;gap:12px;align-items:center}
+.dibar{display:block;position:relative;height:8px;border-radius:999px;background:#2a1450;border:1px solid var(--border);margin:6px 0;overflow:hidden}
+.dibar i{position:absolute;top:0;bottom:0;border-radius:999px}
+.dibar::after{content:"";position:absolute;left:50%;top:0;bottom:0;width:2px;background:#fff;opacity:.7}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}html{scroll-behavior:auto}}
 </style>
 </head>
@@ -688,6 +693,11 @@ async function pollMarket(){if(mktInFlight)return;mktInFlight=true;
   const yd=yes.slice(-5).reduce((s,l)=>s+parseFloat(l[1]),0),nd=no.slice(-5).reduce((s,l)=>s+parseFloat(l[1]),0);
   let yv=0,nv=0;(trades.trades||[]).forEach(t=>{const c=parseFloat(t.count_fp||t.count||0);
    if(t.taker_side==='yes')yv+=c;else if(t.taker_side==='no')nv+=c;});
+  const depth5=lv=>{if(!lv.length)return 0;const best=Math.max(...lv.map(l=>parseFloat(l[0])));
+   return lv.filter(l=>parseFloat(l[0])>=best-0.05).reduce((sum,l)=>sum+parseFloat(l[1]),0);};
+  const wall=lv=>lv.reduce((w,l)=>parseFloat(l[1])>w.q?{q:parseFloat(l[1]),px:parseFloat(l[0])}:w,{q:0,px:0});
+  const yw=wall(yes),nw=wall(no);
+  S.kalshiDepth={yesDepth5:depth5(yes),noDepth5:depth5(no),yesWall:yw.q,yesWallPx:yw.px,noWall:nw.q,noWallPx:nw.px};
   S.kalshiFlow={book_imbalance:round(imbalance(yd,nd),3),yes_bid_depth:Math.round(yd),no_bid_depth:Math.round(nd),
    trade_imbalance:round(imbalance(yv,nv),3),yes_taker_volume:Math.round(yv),no_taker_volume:Math.round(nv)};
  }catch(e){S.kalshiFlow=S.kalshiFlow||{};}
@@ -730,7 +740,7 @@ async function pollTape(){if(tapeInFlight)return;tapeInFlight=true;const now=Dat
  const agg=aggregatedFlow(venues,now);
  S.flow=combineFlow(agg,S.kalshiFlow||{});S.flowT=Date.now();
  S.tapeRows=rows.filter(r=>isFinite(r.usd)&&r.usd>0).sort((a,b)=>b.ts-a.ts).slice(0,300);
- S.tapeT=Date.now();tapeInFlight=false;render();}
+ S.tapeT=Date.now();tapeInFlight=false;if(typeof diIngestTape==='function')diIngestTape(S.tapeRows);render();}
 async function spotBlend(){
  const jobs={
   coinbase:async()=>{const d=await jget('https://api.exchange.coinbase.com/products/BTC-USD/ticker');
@@ -845,6 +855,664 @@ async function pollRecord(){try{
 function calibration(){const r=(S.record||{}).record||{};
  return{shrink:PIN.pinned_effective_s,n_distinct_windows:r.evidence_windows||0,
   brier:r.brier!=null?r.brier:null,ece:r.ece!=null?r.ece:null};}
+/* ================= Data Intelligence (shadow / display only) =================
+   Zero model weight: nothing here feeds evaluateCore, probabilities, the triple
+   gate, or the canonical server settlement record. Public no-key sources only.
+   A factor with no trustworthy public no-key/CORS source, or whose fetch fails
+   with no cached value, is labeled UNAVAILABLE and scored exactly 0 — never
+   invented, never estimated from a different quantity. Derived factors say so.
+   Smarter/faster: per-factor TTL cache + stale-while-revalidate (last good
+   value shown, labeled stale, while a refresh runs), in-flight dedupe by URL,
+   a chunked scheduler (max 3 concurrent, idle-yield between chunks, due-first
+   priority), incremental tape/footprint/CVD ingestion (only unseen prints),
+   memoized candle derivations, persisted last-good values across loads, and
+   per-feature Brier shadow evidence graded only against the canonical server
+   settlement record's settled results. */
+const DI={ver:0,factors:[],byId:{},inflight:new Map(),urlCache:new Map(),queue:[],running:0,
+ tape:{seen:new Set(),cvdUsd:0,buyUsd:0,sellUsd:0,n:0},venueHist:[],memo:{},started:false,
+ evidence:{agg:{},pending:{}},stableHist:[]};
+try{const ev=JSON.parse(localStorage.getItem('prophet1.diEvidence')||'null');
+ if(ev&&ev.agg)DI.evidence=ev;
+ DI.stableHist=JSON.parse(localStorage.getItem('prophet1.diStable')||'[]');}catch(e){}
+const diNow=()=>Date.now();
+const diClampScore=v=>v==null||!isFinite(v)?0:clamp(v,-1,1);
+const diFmtUsd=v=>v==null||!isFinite(v)?'—':(Math.abs(v)>=1e9?'$'+(v/1e9).toFixed(2)+'B':Math.abs(v)>=1e6?'$'+(v/1e6).toFixed(1)+'M':Math.abs(v)>=1e3?'$'+(v/1e3).toFixed(1)+'K':'$'+Math.round(v));
+const diAge=at=>!at?'never':Math.max(0,Math.round((diNow()-at)/1000))+'s ago';
+function diSaveEvidence(){try{localStorage.setItem('prophet1.diEvidence',JSON.stringify(DI.evidence));}catch(e){}}
+/* Fetch layer: in-flight dedupe (same URL+body shares one promise), short-TTL
+   response cache so factors sharing an endpoint (e.g. Deribit options summary
+   for skew + gamma/max-pain) make one request, timeout, no keys ever. */
+async function diFetch(url,opts,ttlMs){
+ const key=url+'|'+((opts&&opts.body)||'');
+ const hit=DI.urlCache.get(key);
+ if(hit&&diNow()-hit.at<(ttlMs||20000))return hit.data;
+ if(DI.inflight.has(key))return DI.inflight.get(key);
+ const p=(async()=>{const ctrl=('AbortController' in window)?new AbortController():null;
+  const timer=ctrl?setTimeout(()=>ctrl.abort(),9000):null;
+  try{const r=await fetch(url,{cache:'no-store',...(opts||{}),...(ctrl?{signal:ctrl.signal}:{})});
+   if(!r.ok)throw new Error('HTTP '+r.status);
+   const ct=r.headers.get('content-type')||'';
+   const data=ct.includes('json')?await r.json():await r.text();
+   DI.urlCache.set(key,{at:diNow(),data});return data;}
+  finally{if(timer)clearTimeout(timer);DI.inflight.delete(key);}})();
+ DI.inflight.set(key,p);return p;}
+const diJson=(url,ttl)=>diFetch(url,null,ttl);
+function diFactor(id,group,label,ttl,weight,source,run,opts){
+ const f={id,group,label,ttl,weight,source,run,directional:!(opts&&opts.context),
+  status:run?'pending':'unavailable',score:0,value:'—',detail:(opts&&opts.reason)||'',
+  at:0,due:0,fails:0,refreshing:false};
+ DI.factors.push(f);DI.byId[id]=f;return f;}
+function diUnavailable(id,group,label,weight,source,reason){
+ return diFactor(id,group,label,3600,weight,source,null,{reason});}
+/* ---- incremental tape ingestion: only unseen prints move CVD/footprint ---- */
+function diIngestTape(rows){
+ const T=DI.tape;let added=0;
+ for(const r of rows){const k=r.venue+'|'+r.ts+'|'+r.px+'|'+Math.round(r.usd);
+  if(T.seen.has(k))continue;T.seen.add(k);added++;
+  if(r.buy){T.buyUsd+=r.usd;T.cvdUsd+=r.usd;}else{T.sellUsd+=r.usd;T.cvdUsd-=r.usd;}T.n++;}
+ if(T.seen.size>20000)T.seen=new Set([...T.seen].slice(-10000));
+ if(added)DI.ver++;}
+function diTapeWindow(sec){const now=diNow()/1000;
+ return (S.tapeRows||[]).filter(r=>now-r.ts<=sec);}
+function diMemo(key,stamp,fn){const m=DI.memo[key];
+ if(m&&m.stamp===stamp)return m.val;const val=fn();DI.memo[key]={stamp,val};return val;}
+const diCandleStamp=()=>{const c=S.candles1m;return c.length?c[c.length-1].ts+'/'+c.length:'none';};
+
+/* ================= factor registry ================= */
+/* --- prediction markets & Kalshi microstructure (shadow re-measurement) --- */
+diFactor('polymarket','Prediction markets','Polymarket BTC up/down',30,1.0,'Polymarket Gamma (public)',async()=>{
+ const d=await diJson('https://gamma-api.polymarket.com/public-search?q='+encodeURIComponent('bitcoin up or down')+'&limit_per_type=10',25000);
+ const now=diNow();let best=null;
+ for(const ev of (d.events||[]))for(const m of (ev.markets||[])){
+  const q=String(m.question||ev.title||'');
+  if(!/bitcoin|btc/i.test(q)||!/up|down|above|below/i.test(q))continue;
+  const end=new Date(m.endDate||ev.endDate||0).getTime();
+  if(!(end>now))continue;
+  let prices=m.outcomePrices,outcomes=m.outcomes;
+  try{if(typeof prices==='string')prices=JSON.parse(prices);if(typeof outcomes==='string')outcomes=JSON.parse(outcomes);}catch(e){continue;}
+  if(!Array.isArray(prices)||!prices.length)continue;
+  let pUp=null;
+  (outcomes||[]).forEach((o,i)=>{if(/up|yes/i.test(String(o)))pUp=parseFloat(prices[i]);});
+  if(pUp==null)pUp=parseFloat(prices[0]);
+  if(!isFinite(pUp))continue;
+  if(!best||end<best.end)best={q,pUp,end};}
+ if(!best)throw new Error('no live Polymarket BTC up/down market found');
+ return{score:diClampScore((best.pUp-0.5)*2),value:'P(UP) '+(best.pUp*100).toFixed(1)+'%',
+  detail:best.q.slice(0,90)+' · ends '+localTime(best.end)+' '+localTz()};});
+diFactor('kalshi_depth','Prediction markets','Kalshi book depth & walls',5,0.8,'Kalshi via proxy (shadow copy)',async()=>{
+ const k=S.kalshiDepth;if(!k)throw new Error('book not captured yet');
+ const tot=k.yesDepth5+k.noDepth5;
+ return{score:tot?diClampScore((k.yesDepth5-k.noDepth5)/tot):0,
+  value:'YES '+Math.round(k.yesDepth5)+' / NO '+Math.round(k.noDepth5)+' (5¢)',
+  detail:'largest YES wall '+Math.round(k.yesWall)+' @ '+cents(k.yesWallPx*100)+
+   ' · largest NO wall '+Math.round(k.noWall)+' @ '+cents(k.noWallPx*100)+' · shadow only'};});
+diFactor('kalshi_taker','Prediction markets','Kalshi taker flow',5,0.6,'Kalshi trades via proxy',async()=>{
+ const k=S.kalshiFlow;if(!k||k.trade_imbalance==null)throw new Error('no Kalshi trades yet');
+ return{score:diClampScore(k.trade_imbalance),
+  value:'imbalance '+k.trade_imbalance.toFixed(2),
+  detail:'YES taker '+k.yes_taker_volume+' / NO taker '+k.no_taker_volume+
+   ' · already inside frozen flow — correlated, not independent'};});
+/* --- BRTI constituent books & spot microstructure --- */
+diFactor('brti_books','Spot microstructure','BRTI constituent book imbalance',20,1.0,
+ 'Coinbase/Kraken/Bitstamp/Gemini/Binance.US books (public)',async()=>{
+ const jobs={
+  coinbase:async()=>{const d=await diJson('https://api.exchange.coinbase.com/products/BTC-USD/book?level=2',15000);
+   return{bids:d.bids.map(x=>[+x[0],+x[1]]),asks:d.asks.map(x=>[+x[0],+x[1]])};},
+  kraken:async()=>{const d=await diJson('https://api.kraken.com/0/public/Depth?pair=XBTUSD&count=25',15000);
+   const r=Object.values(d.result||{})[0]||{};
+   return{bids:(r.bids||[]).map(x=>[+x[0],+x[1]]),asks:(r.asks||[]).map(x=>[+x[0],+x[1]])};},
+  bitstamp:async()=>{const d=await diJson('https://www.bitstamp.net/api/v2/order_book/btcusd/',15000);
+   return{bids:(d.bids||[]).map(x=>[+x[0],+x[1]]),asks:(d.asks||[]).map(x=>[+x[0],+x[1]])};},
+  gemini:async()=>{const d=await diJson('https://api.gemini.com/v1/book/btcusd',15000);
+   return{bids:(d.bids||[]).map(x=>[+x.price,+x.amount]),asks:(d.asks||[]).map(x=>[+x.price,+x.amount])};},
+  binance_us:async()=>{const d=await diJson('https://api.binance.us/api/v3/depth?symbol=BTCUSD&limit=50',15000);
+   return{bids:(d.bids||[]).map(x=>[+x[0],+x[1]]),asks:(d.asks||[]).map(x=>[+x[0],+x[1]])};}};
+ let bidUsd=0,askUsd=0,live=[];
+ await Promise.all(Object.entries(jobs).map(async([name,f])=>{try{
+  const b=await f();if(!b.bids.length||!b.asks.length)return;
+  const mid=(b.bids[0][0]+b.asks[0][0])/2;
+  b.bids.filter(x=>x[0]>=mid*0.999).forEach(x=>bidUsd+=x[0]*x[1]);
+  b.asks.filter(x=>x[0]<=mid*1.001).forEach(x=>askUsd+=x[0]*x[1]);
+  live.push(name);}catch(e){}}));
+ if(!live.length||!(bidUsd+askUsd))throw new Error('all constituent books unavailable');
+ return{score:diClampScore((bidUsd-askUsd)/(bidUsd+askUsd)),
+  value:'bid '+diFmtUsd(bidUsd)+' / ask '+diFmtUsd(askUsd)+' (±0.1%)',
+  detail:live.length+'/5 BRTI-constituent venues live: '+live.join(', ')+
+   ' · approximation, never official BRTI'};});
+diFactor('tape_cvd','Spot microstructure','Tape CVD (buy−sell $)',10,1.0,'Public prints, incremental',async()=>{
+ const rows=diTapeWindow(900);if(!rows.length)throw new Error('tape empty');
+ let buy=0,sell=0;rows.forEach(r=>r.buy?buy+=r.usd:sell+=r.usd);
+ const tot=buy+sell;
+ return{score:tot?diClampScore((buy-sell)/tot*1.5):0,
+  value:'15m CVD '+(buy-sell>=0?'+':'−')+diFmtUsd(Math.abs(buy-sell)).slice(0),
+  detail:'buy '+diFmtUsd(buy)+' / sell '+diFmtUsd(sell)+' · session CVD '+
+   (DI.tape.cvdUsd>=0?'+':'−')+diFmtUsd(Math.abs(DI.tape.cvdUsd))+' over '+DI.tape.n+' prints'};});
+diFactor('whale_prints','Spot microstructure','Whale prints ≥$100K',10,0.8,'Public prints',async()=>{
+ if(!diTapeWindow(3600).length)throw new Error('tape empty');
+ const rows=diTapeWindow(3600).filter(r=>r.usd>=100000);
+ if(!rows.length)return{score:0,value:'none ≥$100K in 1h',detail:'quiet tape — scored 0, not bearish'};
+ let buy=0,sell=0;rows.forEach(r=>r.buy?buy+=r.usd:sell+=r.usd);
+ return{score:diClampScore((buy-sell)/(buy+sell)),
+  value:rows.length+' prints · buy '+diFmtUsd(buy)+' / sell '+diFmtUsd(sell),
+  detail:'largest '+diFmtUsd(Math.max(...rows.map(r=>r.usd)))+' · public venues only'};});
+diFactor('sweep','Spot microstructure','Sweep / aggression burst',10,0.7,'Public prints',async()=>{
+ if(!diTapeWindow(900).length)throw new Error('tape empty');
+ const rows=diTapeWindow(60).filter(r=>r.usd>=25000);
+ const buys=rows.filter(r=>r.buy),sells=rows.filter(r=>!r.buy);
+ const bUsd=buys.reduce((s,r)=>s+r.usd,0),sUsd=sells.reduce((s,r)=>s+r.usd,0);
+ const sweep=buys.length>=3&&bUsd>sUsd*2?'BUY sweep':sells.length>=3&&sUsd>bUsd*2?'SELL sweep':'no sweep';
+ return{score:sweep==='BUY sweep'?0.7:sweep==='SELL sweep'?-0.7:0,
+  value:sweep+' (60s ≥$25K: '+buys.length+'B/'+sells.length+'S)',
+  detail:'buy '+diFmtUsd(bUsd)+' / sell '+diFmtUsd(sUsd)+' in last 60s'};});
+diFactor('footprint','Spot microstructure','Footprint (price-bucket delta)',15,0.7,'Public prints, derived',async()=>{
+ const rows=diTapeWindow(900);if(rows.length<10)throw new Error('not enough prints');
+ const buckets=new Map();
+ rows.forEach(r=>{const b=Math.round(r.px/25)*25;
+  const cur=buckets.get(b)||{buy:0,sell:0};r.buy?cur.buy+=r.usd:cur.sell+=r.usd;buckets.set(b,cur);});
+ const sorted=[...buckets.entries()].sort((a,b)=>(b[1].buy+b[1].sell)-(a[1].buy+a[1].sell)).slice(0,3);
+ let buy=0,sell=0;buckets.forEach(v=>{buy+=v.buy;sell+=v.sell;});
+ return{score:diClampScore((buy-sell)/Math.max(1,buy+sell)*1.2),
+  value:'POC '+fmt$(sorted[0][0])+' · delta '+(buy-sell>=0?'+':'−')+diFmtUsd(Math.abs(buy-sell)),
+  detail:'top buckets '+sorted.map(([p,v])=>fmt$(p)+' '+(v.buy>=v.sell?'buy':'sell')+'-heavy').join(' · ')+
+   ' · $25 buckets from public prints (approximation)'};});
+diFactor('anchored_vwap','Spot microstructure','Anchored VWAP (day + window)',15,0.8,'Coinbase 1m candles, derived',async()=>{
+ return diMemo('avwap',diCandleStamp()+'/'+(S.mkt?S.mkt.ticker:''),()=>{
+  const c=S.candles1m;if(c.length<10||!S.spot)throw new Error('candles not in yet');
+  const et=etNow();const dayStart=diNow()/1000-(et.hour*3600+et.minute*60);
+  const winStart=S.mkt?new Date(S.mkt.open_time).getTime()/1000:0;
+  const avwap=from=>{let pv=0,v=0;c.forEach(x=>{if(x.ts>=from){pv+=(x.high+x.low+x.close)/3*x.volume;v+=x.volume;}});
+   return v?pv/v:null;};
+  const day=avwap(dayStart),win=avwap(winStart);
+  if(!day)throw new Error('no volume in anchor range');
+  const dev=(S.spot-day)/day*100;
+  return{score:diClampScore(Math.tanh(dev/0.15)),
+   value:'day AVWAP '+fmt$(day)+' ('+(dev>=0?'+':'')+dev.toFixed(3)+'%)',
+   detail:'window AVWAP '+(win?fmt$(win):'—')+' · ET-midnight anchor, typical price'};});});
+diFactor('liquidity','Spot microstructure','Liquidity pools (swings/rounds)',20,0.6,'Candles + round numbers, derived',async()=>{
+ return diMemo('liq',diCandleStamp(),()=>{
+  const c=S.candles1m.slice(-180);if(c.length<30||!S.spot)throw new Error('candles not in yet');
+  const highs=[],lows=[];
+  for(let i=2;i<c.length-2;i++){
+   if(c[i].high>=c[i-1].high&&c[i].high>=c[i+1].high)highs.push(c[i].high);
+   if(c[i].low<=c[i-1].low&&c[i].low<=c[i+1].low)lows.push(c[i].low);}
+  const roundUp=Math.ceil(S.spot/1000)*1000,roundDn=Math.floor(S.spot/1000)*1000;
+  const above=Math.min(...highs.filter(h=>h>S.spot).concat([roundUp]));
+  const below=Math.max(...lows.filter(l=>l<S.spot).concat([roundDn]));
+  const dUp=above-S.spot,dDn=S.spot-below;
+  return{score:diClampScore((dDn-dUp)/Math.max(1,dUp+dDn)*0.8),
+   value:'pool above '+fmt$(above)+' (+$'+Math.round(dUp)+') · below '+fmt$(below)+' (−$'+Math.round(dDn)+')',
+   detail:'nearest swing/round-$1K pools; closer pool = nearer magnet (hypothesis, shadow)'};});});
+diFactor('session_ranges','Spot microstructure','Session ranges (Asia/EU/US)',30,0.6,'Coinbase 15m candles, derived',async()=>{
+ return diMemo('sess',diCandleStamp(),()=>{
+  const c=S.candles15;if(c.length<8||!S.spot)throw new Error('candles not in yet');
+  const fmt=new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',hour:'numeric',hour12:false});
+  const ranges={Asia:null,Europe:null,US:null};
+  const dayAgo=diNow()/1000-86400;
+  c.forEach(x=>{if(x.ts<dayAgo)return;
+   const h=parseInt(fmt.format(new Date(x.ts*1000)))%24;
+   const name=h<3||h>=20?'Asia':h<9?'Europe':'US';
+   const r=ranges[name]||{hi:-Infinity,lo:Infinity};
+   r.hi=Math.max(r.hi,x.high);r.lo=Math.min(r.lo,x.low);ranges[name]=r;});
+  const parts=Object.entries(ranges).filter(([,r])=>r&&isFinite(r.hi))
+   .map(([n,r])=>n+' '+fmt$(r.lo)+'–'+fmt$(r.hi));
+  if(!parts.length)throw new Error('no session data');
+  const us=ranges.US;let pos=null;
+  if(us&&us.hi>us.lo)pos=(S.spot-us.lo)/(us.hi-us.lo);
+  return{score:pos==null?0:diClampScore((pos-0.5)*1.2),
+   value:parts.join(' · '),
+   detail:pos==null?'US range not formed yet':'spot at '+(pos*100).toFixed(0)+'% of US session range (ET buckets)'};});});
+diFactor('lead_lag','Spot microstructure','Cross-exchange lead/lag',20,0.4,'Blend venue history, derived',async()=>{
+ const h=DI.venueHist;if(h.length<12)throw new Error('building venue history ('+h.length+'/12 samples)');
+ const venues=Object.keys(h[h.length-1].prices);
+ const rets=v=>h.map((s,i)=>i&&s.prices[v]&&h[i-1].prices[v]?Math.log(s.prices[v]/h[i-1].prices[v]):null);
+ const corr=(a,b)=>{const pairs=a.map((x,i)=>[x,b[i]]).filter(p=>p[0]!=null&&p[1]!=null);
+  if(pairs.length<8)return null;
+  const ma=pairs.reduce((s,p)=>s+p[0],0)/pairs.length,mb=pairs.reduce((s,p)=>s+p[1],0)/pairs.length;
+  let num=0,da=0,db=0;pairs.forEach(p=>{num+=(p[0]-ma)*(p[1]-mb);da+=(p[0]-ma)**2;db+=(p[1]-mb)**2;});
+  return da&&db?num/Math.sqrt(da*db):null;};
+ let best=null;
+ venues.forEach(v=>{if(v==='coinbase')return;
+  const r=rets(v),cb=rets('coinbase');
+  const lag=corr(r.slice(0,-1),cb.slice(1)); /* venue move, then Coinbase next sample */
+  if(lag!=null&&(!best||lag>best.lag))best={v,lag};});
+ if(!best)throw new Error('not enough aligned venue returns');
+ return{score:0,value:best.v+' leads Coinbase (lag-1 r='+best.lag.toFixed(2)+')',
+  detail:h.length+' blend samples · context only, no directional claim'};},{context:true});
+diFactor('blend_spread','Spot microstructure','Venue spread / dispersion',15,0.3,'Spot blend',async()=>{
+ if(!S.blend)throw new Error('blend not in yet');
+ return{score:0,value:S.blend.n_venues+' venues · spread '+S.blend.venue_spread_bps+' bps',
+  detail:'median '+fmt$(S.blend.median_price)+' · inliers '+S.blend.n_inliers+
+   ' · wide dispersion = trust spot less (context)'};},{context:true});
+/* --- derivatives --- */
+diFactor('perp_funding','Derivatives','Perp funding (contrarian)',30,0.8,'OKX/Hyperliquid/Deribit',async()=>{
+ const f=(S.extras||{}).funding_oi;if(!f||f.funding_pct_8h==null)throw new Error('funding not in yet');
+ return{score:diClampScore(-(f.crowding_score||0)),
+  value:f.funding_pct_8h.toFixed(4)+'%/8h · crowding '+(f.crowding_score==null?'—':f.crowding_score.toFixed(2)),
+  detail:(f.venues||[]).join(', ')+' · already in frozen extras — correlated'};});
+diFactor('perp_oi','Derivatives','Open interest change',30,0.7,'OKX OI history',async()=>{
+ const f=(S.extras||{}).funding_oi;if(!f||f.oi_change_15m_pct==null)throw new Error('OI not in yet');
+ const dir=S.spot&&S.mkt?(S.spot>=parseFloat(S.mkt.floor_strike)?1:-1):0;
+ return{score:diClampScore(dir*Math.tanh(f.oi_change_15m_pct/0.5)),
+  value:'OI '+(f.oi_change_15m_pct>=0?'+':'')+f.oi_change_15m_pct.toFixed(3)+'% 15m · '+
+   (f.oi_change_1h_pct==null?'—':(f.oi_change_1h_pct>=0?'+':'')+f.oi_change_1h_pct.toFixed(3)+'% 1h'),
+  detail:'rising OI behind the leader vs exact floor_strike (hypothesis)'};});
+diFactor('perp_basis','Derivatives','Perp basis / premium',30,0.6,'OKX/Deribit/Hyperliquid + Bybit',async()=>{
+ const f=(S.extras||{}).funding_oi;let bybit=null;
+ try{const d=await diJson('https://api.bybit.com/v5/market/tickers?category=linear&symbol=BTCUSDT',25000);
+  const t=((d.result||{}).list||[])[0];
+  if(t&&+t.indexPrice)bybit=(+t.markPrice-+t.indexPrice)/+t.indexPrice*100;}catch(e){}
+ const prem=f&&f.premium_pct!=null?f.premium_pct:bybit;
+ if(prem==null)throw new Error('basis unavailable');
+ return{score:diClampScore(-Math.tanh(prem/0.10)),
+  value:'premium '+prem.toFixed(4)+'%'+(bybit!=null?' · Bybit '+bybit.toFixed(4)+'%':''),
+  detail:'rich perp premium read contrarian (hypothesis, shadow)'};});
+diFactor('long_short','Derivatives','Long/short account ratio',60,0.7,'OKX + Bybit (public)',async()=>{
+ let okx=null,bybit=null;
+ try{const d=await diJson('https://www.okx.com/api/v5/rubik/stat/contracts/long-short-account-ratio?instId=BTC-USDT-SWAP&period=5m',50000);
+  if(d.data&&d.data[0])okx=parseFloat(d.data[0][1]);}catch(e){}
+ try{const d=await diJson('https://api.bybit.com/v5/market/account-ratio?category=linear&symbol=BTCUSDT&period=5min',50000);
+  const t=((d.result||{}).list||[])[0];
+  if(t&&+t.sellRatio)bybit=+t.buyRatio/+t.sellRatio;}catch(e){}
+ const ratio=okx!=null&&bybit!=null?(okx+bybit)/2:(okx!=null?okx:bybit);
+ if(ratio==null||!isFinite(ratio))throw new Error('long/short ratio unavailable');
+ return{score:diClampScore(-Math.tanh(Math.log(ratio)/0.7)),
+  value:'L/S '+ratio.toFixed(2)+(okx!=null?' · OKX '+okx.toFixed(2):'')+(bybit!=null?' · Bybit '+bybit.toFixed(2):''),
+  detail:'crowded longs read contrarian (hypothesis, shadow)'};});
+diFactor('liquidations','Derivatives','Liquidations (filled)',30,0.7,'OKX liquidation-orders',async()=>{
+ const l=(S.extras||{}).liquidations;
+ if(!l||!l.last_1h||l.last_1h.imbalance==null)throw new Error('liquidations not in yet');
+ return{score:diClampScore(l.last_1h.imbalance),
+  value:'1h '+diFmtUsd(l.last_1h.total_liq_usd)+' · imbalance '+l.last_1h.imbalance.toFixed(2),
+  detail:'long liq '+diFmtUsd(l.last_1h.long_liq_usd)+' / short liq '+diFmtUsd(l.last_1h.short_liq_usd)+
+   (l.stale?' · STALE feed':'')+' · already in frozen extras — correlated'};});
+diUnavailable('liq_heatmap','Derivatives','Liquidation heatmap (positioning)',0.7,'—',
+ 'No public no-key positioning/heatmap source; filled liquidations above are real, a heatmap would be invented — scored 0');
+diFactor('options_skew','Options & vol','Options IV skew (Deribit)',120,0.7,'Deribit public summary',async()=>{
+ const rows=await diDeribitOptions();
+ const spot=rows.spot;let putIv=[],callIv=[];
+ rows.nearest.forEach(o=>{if(o.iv==null)return;
+  if(o.type==='P'&&o.strike<spot*0.97)putIv.push(o.iv);
+  if(o.type==='C'&&o.strike>spot*1.03)callIv.push(o.iv);});
+ if(!putIv.length||!callIv.length)throw new Error('skew wings not quoted');
+ const avg=a=>a.reduce((s,x)=>s+x,0)/a.length;
+ const skew=avg(putIv)-avg(callIv);
+ return{score:diClampScore(-Math.tanh(skew/10)),
+  value:'put IV '+avg(putIv).toFixed(1)+'% / call IV '+avg(callIv).toFixed(1)+'% · skew '+skew.toFixed(1)+'pts',
+  detail:'nearest expiry '+rows.expiryLabel+' · heavy put skew = downside hedging (hypothesis)'};});
+diFactor('gamma_maxpain','Options & vol','Gamma / max pain (Deribit)',120,0.6,'Deribit public summary, derived',async()=>{
+ const rows=await diDeribitOptions();const spot=rows.spot;
+ const strikes=[...new Set(rows.nearest.map(o=>o.strike))].sort((a,b)=>a-b);
+ let maxPain=null,bestPain=Infinity;
+ strikes.forEach(k=>{let pain=0;
+  rows.nearest.forEach(o=>{pain+=o.oi*Math.abs(k-o.strike);});
+  if(pain<bestPain){bestPain=pain;maxPain=k;}});
+ /* Black-Scholes gamma magnitude from mark IV; dealer sign is not public, so
+    gamma is reported as magnitude only and never signed by assumption. */
+ let gammaUsd=0;const T=Math.max(rows.expiryMs-diNow(),3600e3)/(365.25*86400e3);
+ rows.nearest.forEach(o=>{if(!o.iv||!o.oi)return;const sig=o.iv/100;
+  const d1=(Math.log(spot/o.strike)+0.5*sig*sig*T)/(sig*Math.sqrt(T));
+  const pdf=Math.exp(-d1*d1/2)/Math.sqrt(2*Math.PI);
+  gammaUsd+=o.oi*pdf/(spot*sig*Math.sqrt(T))*spot*spot*0.01;});
+ const dist=maxPain?(maxPain-spot)/spot*100:0;
+ return{score:diClampScore(Math.tanh(dist/1.5)*0.6),
+  value:'max pain '+fmt$(maxPain)+' ('+(dist>=0?'+':'')+dist.toFixed(2)+'% vs spot)',
+  detail:'|gamma| ≈ '+diFmtUsd(gammaUsd)+' per 1% move (magnitude only, dealer sign not public) · expiry '+
+   rows.expiryLabel+' · pinning hypothesis, shadow'};});
+diFactor('vol_expiry','Options & vol','DVOL / expiry concentration',120,0.4,'Deribit DVOL (public)',async()=>{
+ const end=diNow(),start=end-2*86400e3;
+ const d=await diJson('https://www.deribit.com/api/v2/public/get_volatility_index_data?currency=BTC&start_timestamp='+
+  start+'&end_timestamp='+end+'&resolution=3600',100000);
+ const data=((d.result||{}).data)||[];
+ if(data.length<2)throw new Error('DVOL unavailable');
+ const last=data[data.length-1][4],prev=data[Math.max(0,data.length-25)][4];
+ const rows=await diDeribitOptions().catch(()=>null);
+ return{score:0,value:'DVOL '+last.toFixed(1)+' ('+(last-prev>=0?'+':'')+(last-prev).toFixed(1)+' 24h)',
+  detail:(rows?'nearest expiry '+rows.expiryLabel+' OI '+Math.round(rows.nearest.reduce((s,o)=>s+o.oi,0))+' BTC · ':'')+
+   'vol context only, no directional claim'};},{context:true});
+async function diDeribitOptions(){
+ const d=await diJson('https://www.deribit.com/api/v2/public/get_book_summary_by_currency?currency=BTC&kind=option',100000);
+ const rows=(d.result||[]).map(r=>{const p=String(r.instrument_name||'').split('-');
+  if(p.length<4)return null;
+  const expiryMs=Date.parse(p[1].slice(0,2)+' '+p[1].slice(2,5)+' 20'+p[1].slice(5)+' UTC');
+  return{expiryMs,strike:parseFloat(p[2]),type:p[3],oi:parseFloat(r.open_interest)||0,
+   iv:r.mark_iv!=null?parseFloat(r.mark_iv):null,
+   underlying:parseFloat(r.underlying_price)||null};}).filter(o=>o&&isFinite(o.expiryMs)&&o.expiryMs>diNow());
+ if(!rows.length)throw new Error('Deribit options unavailable');
+ const spot=(rows.find(o=>o.underlying)||{}).underlying||S.spot;
+ if(!spot)throw new Error('no underlying price');
+ const expiryMs=Math.min(...rows.map(o=>o.expiryMs));
+ return{spot,expiryMs,expiryLabel:new Date(expiryMs).toLocaleDateString([],{month:'short',day:'numeric'}),
+  nearest:rows.filter(o=>o.expiryMs===expiryMs)};}
+/* --- CME / COT: no trustworthy no-key CORS source — labeled, scored 0 --- */
+diUnavailable('cme_basis','Derivatives','CME futures basis',0.6,'—',
+ 'CME delayed quotes have no public no-key CORS endpoint wired here — scored 0, not proxied or guessed');
+diUnavailable('cot','Derivatives','CFTC COT positioning',0.5,'—',
+ 'Weekly COT has no verified no-key CORS endpoint wired here — scored 0 rather than parsed from an unverified dataset');
+/* --- cross-asset & macro --- */
+async function diCoinbaseChange(product){
+ const end=new Date(),start=new Date(diNow()-3*3600e3);
+ const d=await diJson('https://api.exchange.coinbase.com/products/'+product+
+  '/candles?granularity=900&start='+start.toISOString()+'&end='+end.toISOString(),60000);
+ const rows=d.map(c=>({ts:c[0],close:c[4]})).sort((a,b)=>a.ts-b.ts);
+ if(rows.length<2)throw new Error(product+' candles unavailable');
+ const last=rows[rows.length-1].close,prev=rows[rows.length-2].close;
+ return{last,chg15:(last-prev)/prev*100};}
+diFactor('eth_beta','Cross-asset','ETH lead / beta',60,0.7,'Coinbase ETH-USD (public)',async()=>{
+ const eth=await diCoinbaseChange('ETH-USD');
+ return{score:diClampScore(Math.tanh(eth.chg15/0.3)),
+  value:'ETH '+fmt$(eth.last)+' · '+(eth.chg15>=0?'+':'')+eth.chg15.toFixed(2)+'% 15m',
+  detail:'risk-asset beta read-through (hypothesis, shadow)'};});
+diFactor('dominance','Cross-asset','BTC dominance',300,0.4,'CoinGecko global (public)',async()=>{
+ const d=await diJson('https://api.coingecko.com/api/v3/global',240000);
+ const dom=((d.data||{}).market_cap_percentage||{}).btc;
+ if(dom==null)throw new Error('dominance unavailable');
+ const mcapChg=(d.data||{}).market_cap_change_percentage_24h_usd;
+ return{score:diClampScore(Math.tanh(((mcapChg||0))/3)*0.5),
+  value:'dominance '+dom.toFixed(1)+'%',
+  detail:'total crypto mcap 24h '+(mcapChg==null?'—':(mcapChg>=0?'+':'')+mcapChg.toFixed(2)+'%')};});
+diFactor('gold','Cross-asset','Gold (PAXG proxy)',120,0.4,'Coinbase PAXG-USD (public)',async()=>{
+ const g=await diCoinbaseChange('PAXG-USD');
+ return{score:diClampScore(-Math.tanh(g.chg15/0.2)*0.6),
+  value:'PAXG '+fmt$(g.last)+' · '+(g.chg15>=0?'+':'')+g.chg15.toFixed(2)+'% 15m',
+  detail:'tokenized-gold proxy, labeled as proxy — not spot XAU'};});
+diUnavailable('oil','Cross-asset','Oil (WTI/Brent)',0.3,'—',
+ 'No public no-key CORS oil quote wired here — scored 0, not substituted with an energy token');
+async function diStooq(symbols){
+ const txt=await diFetch('https://stooq.com/q/l/?s='+symbols+'&f=sd2t2ohlcv&h&e=csv',null,240000);
+ if(typeof txt!=='string')throw new Error('stooq unavailable');
+ const out={};
+ txt.trim().split('\n').slice(1).forEach(line=>{const p=line.split(',');
+  if(p.length>=7&&isFinite(+p[6])&&isFinite(+p[3])&&+p[3]>0)
+   out[p[0]]={close:+p[6],chg:(+p[6]-+p[3])/+p[3]*100};});
+ if(!Object.keys(out).length)throw new Error('stooq returned no rows');
+ return out;}
+diFactor('dxy','Macro','DXY dollar index',300,0.6,'Stooq (public CSV)',async()=>{
+ const d=await diStooq('^dxy');const r=d['^DXY']||Object.values(d)[0];
+ if(!r)throw new Error('DXY unavailable');
+ return{score:diClampScore(-Math.tanh(r.chg/0.2)),
+  value:'DXY '+r.close.toFixed(2)+' · '+(r.chg>=0?'+':'')+r.chg.toFixed(2)+'% today',
+  detail:'stronger dollar = BTC headwind (hypothesis) · delayed daily bar'};});
+diFactor('yields_equities','Macro','Yields & equities (SPX/10Y)',300,0.6,'Stooq (public CSV)',async()=>{
+ const d=await diStooq('^spx,10usy.b');
+ const spx=d['^SPX'],y=d['10USY.B'];
+ if(!spx&&!y)throw new Error('macro quotes unavailable');
+ let score=0,n=0;
+ if(spx){score+=Math.tanh(spx.chg/0.5);n++;}
+ if(y){score+=-Math.tanh(y.chg/2);n++;}
+ return{score:diClampScore(score/Math.max(1,n)),
+  value:(spx?'SPX '+(spx.chg>=0?'+':'')+spx.chg.toFixed(2)+'%':'SPX —')+' · '+
+   (y?'10Y '+y.close.toFixed(2)+'%':'10Y —'),
+  detail:'risk-on equities / lower yields read supportive (hypothesis) · delayed daily bars'};});
+diUnavailable('macro_calendar','Macro','Macro calendar (CPI/FOMC)',0.5,'—',
+ 'No public no-key economic-calendar source wired here — scored 0; event risk is never guessed');
+/* --- sentiment / news / social --- */
+diFactor('fear_greed','Sentiment','Fear & Greed (contrarian)',900,0.5,'alternative.me (public)',async()=>{
+ const d=await diJson('https://api.alternative.me/fng/?limit=2',800000);
+ const cur=(d.data||[])[0];if(!cur)throw new Error('Fear & Greed unavailable');
+ const v=parseFloat(cur.value);
+ return{score:diClampScore(-(v-50)/50*0.7),
+  value:v.toFixed(0)+' · '+cur.value_classification,
+  detail:'extreme greed read contrarian, extreme fear supportive (hypothesis)'};});
+diFactor('news_tone','Sentiment','News tone (GDELT)',600,0.5,'GDELT DOC API (public)',async()=>{
+ const d=await diJson('https://api.gdeltproject.org/api/v2/doc/doc?query='+
+  encodeURIComponent('bitcoin')+'&mode=tonechart&timespan=1d&format=json',500000);
+ const series=(d.tonechart||[])[0];
+ const pts=series&&series.data;
+ if(!pts||!pts.length)throw new Error('GDELT tone unavailable');
+ const tone=pts[pts.length-1].value;
+ if(!isFinite(tone))throw new Error('GDELT tone unparsable');
+ return{score:diClampScore(Math.tanh(tone/2)),
+  value:'tone '+(tone>=0?'+':'')+tone.toFixed(2)+' (24h news)',
+  detail:'average article tone, all bitcoin coverage — noisy, shadow only'};});
+diUnavailable('social_trends','Sentiment','Social / search trends',0.5,'—',
+ 'X/Reddit/Google Trends need keys or block CORS — scored 0, sentiment is not fabricated from headlines');
+/* --- on-chain --- */
+diUnavailable('sopr_mvrv','On-chain','SOPR / MVRV',0.6,'—',
+ 'SOPR/MVRV are key-gated (e.g. Glassnode) with no public no-key source — scored 0, never approximated');
+diFactor('active_addresses','On-chain','Active addresses',1800,0.4,'blockchain.info charts (public)',async()=>{
+ const d=await diJson('https://api.blockchain.info/charts/n-unique-addresses?timespan=14days&format=json&cors=true',1500000);
+ const vals=(d.values||[]).map(v=>v.y).filter(isFinite);
+ if(vals.length<8)throw new Error('active addresses unavailable');
+ const recent=vals.slice(-3).reduce((s,x)=>s+x,0)/3;
+ const prior=vals.slice(-10,-3).reduce((s,x)=>s+x,0)/7;
+ const chg=(recent-prior)/prior*100;
+ return{score:diClampScore(Math.tanh(chg/5)*0.6),
+  value:Math.round(recent).toLocaleString()+' addr/day · '+(chg>=0?'+':'')+chg.toFixed(1)+'% vs prior week',
+  detail:'daily unique addresses, lagging — context-weighted shadow'};});
+diFactor('mempool','On-chain','Mempool fees & congestion',60,0.3,'mempool.space (public)',async()=>{
+ const[fees,mp]=await Promise.all([
+  diJson('https://mempool.space/api/v1/fees/recommended',50000),
+  diJson('https://mempool.space/api/mempool',50000)]);
+ return{score:0,value:'fastest '+fees.fastestFee+' sat/vB · '+mp.count.toLocaleString()+' txs queued',
+  detail:'vsize '+(mp.vsize/1e6).toFixed(1)+' MvB · congestion context only'};},{context:true});
+diFactor('whale_onchain','On-chain','On-chain whale txs (mempool)',60,0.5,'mempool.space recent (public)',async()=>{
+ const d=await diJson('https://mempool.space/api/mempool/recent',50000);
+ if(!Array.isArray(d))throw new Error('recent txs unavailable');
+ const big=d.filter(t=>t.value>=50e8); /* ≥50 BTC */
+ const totalBtc=big.reduce((s,t)=>s+t.value,0)/1e8;
+ return{score:0,value:big.length+' txs ≥50 BTC in recent mempool · '+totalBtc.toFixed(1)+' BTC',
+  detail:'direction (exchange in/out) is not public from this feed — context only, scored 0'};},{context:true});
+diFactor('mining','On-chain','Mining hashrate / hashprice',600,0.4,'mempool.space mining (public)',async()=>{
+ const d=await diJson('https://mempool.space/api/v1/mining/hashrate/3d',500000);
+ const hr=d.currentHashrate;if(!hr)throw new Error('hashrate unavailable');
+ const ph=hr/1e15;
+ let hashprice=null;
+ if(S.spot)hashprice=(3.125*144*S.spot)/ph; /* subsidy only; fees excluded, labeled */
+ return{score:0,value:(hr/1e18).toFixed(0)+' EH/s'+(hashprice?' · hashprice ≈ $'+hashprice.toFixed(0)+'/PH/day':''),
+  detail:'hashprice = block subsidy only at current spot, fees excluded — approximation, context only'};},{context:true});
+diFactor('miner_pools','On-chain','Miner pool flow (recent blocks)',300,0.3,'mempool.space blocks (public)',async()=>{
+ const d=await diJson('https://mempool.space/api/blocks',240000);
+ if(!Array.isArray(d)||!d.length)throw new Error('blocks unavailable');
+ const pools={};let fees=0;
+ d.slice(0,10).forEach(b=>{const name=(b.extras&&b.extras.pool&&b.extras.pool.name)||'unknown';
+  pools[name]=(pools[name]||0)+1;fees+=(b.extras&&b.extras.totalFees)||0;});
+ const top=Object.entries(pools).sort((a,b)=>b[1]-a[1])[0];
+ return{score:0,value:'last 10 blocks: '+top[0]+' mined '+top[1],
+  detail:'avg fees/block '+(fees/10/1e8).toFixed(3)+' BTC · miner selling direction not public — context only'};},{context:true});
+/* --- flows & stablecoins --- */
+diUnavailable('etf_flows','Flows','Spot BTC ETF flows',0.7,'—',
+ 'Daily ETF flow tables have no public no-key CORS source wired here — scored 0, never scraped from a guessed table');
+diUnavailable('exchange_flows','Flows','Exchange netflows',0.7,'—',
+ 'Exchange wallet labeling is key-gated — scored 0; unlabeled whale txs above are context only');
+diFactor('stablecoin_supply','Flows','Stablecoin supply & flow',900,0.6,'DefiLlama stablecoins (public)',async()=>{
+ const d=await diJson('https://stablecoins.llama.fi/stablecoins?includePrices=true',800000);
+ const assets=(d.peggedAssets||[]).filter(a=>a.pegType==='peggedUSD');
+ if(!assets.length)throw new Error('stablecoin supply unavailable');
+ const total=assets.reduce((s,a)=>s+(((a.circulating||{}).peggedUSD)||0),0);
+ const now=diNow();
+ DI.stableHist=DI.stableHist.filter(h=>now-h.t<7*86400e3);
+ const prior=DI.stableHist.find(h=>now-h.t>12*3600e3);
+ if(!DI.stableHist.length||now-DI.stableHist[DI.stableHist.length-1].t>3600e3){
+  DI.stableHist.push({t:now,total});
+  try{localStorage.setItem('prophet1.diStable',JSON.stringify(DI.stableHist));}catch(e){}}
+ if(!prior)return{score:0,value:diFmtUsd(total)+' USD-stable supply',
+  detail:'building local baseline — flow scored 0 until a ≥12h-old reading exists'};
+ const chg=(total-prior.total)/prior.total*100;
+ return{score:diClampScore(Math.tanh(chg/0.2)),
+  value:diFmtUsd(total)+' · '+(chg>=0?'+':'')+chg.toFixed(3)+'% vs ≥12h ago',
+  detail:'minting = dry powder hypothesis · local baseline, this device'};});
+diFactor('borrow_rates','Flows','Stablecoin borrow rates',1800,0.4,'DefiLlama yields (public)',async()=>{
+ const d=await diJson('https://yields.llama.fi/pools',1500000);
+ const pools=(d.data||[]).filter(p=>/^(USDC|USDT)$/.test(p.symbol||'')&&
+  p.apyBaseBorrow!=null&&isFinite(p.apyBaseBorrow)&&p.tvlUsd>50e6);
+ if(!pools.length)throw new Error('borrow pools unavailable');
+ /* chunked median over a large payload: process in slices, yield between */
+ const rates=[];
+ for(let i=0;i<pools.length;i+=200){pools.slice(i,i+200).forEach(p=>rates.push(p.apyBaseBorrow));
+  if(i+200<pools.length)await new Promise(r=>setTimeout(r,0));}
+ rates.sort((a,b)=>a-b);
+ const med=rates[rates.length>>1];
+ return{score:diClampScore(-Math.tanh((med-5)/5)*0.6),
+  value:'median borrow '+med.toFixed(2)+'% APY ('+rates.length+' large pools)',
+  detail:'expensive leverage read as froth (hypothesis) · USDC/USDT, TVL>$50M'};});
+diFactor('robinhood_ctx','Cross-asset','Robinhood quote gap',30,0.3,'Robinhood public quote',async()=>{
+ if(!S.robinhood||!S.robinhood.price||!S.spot)throw new Error('Robinhood quote unavailable');
+ const bps=(S.robinhood.price-S.spot)/S.spot*10000;
+ return{score:diClampScore(Math.tanh(bps/15)*0.5),
+  value:fmt$(S.robinhood.price)+' · '+(bps>=0?'+':'')+bps.toFixed(1)+' bps vs spot',
+  detail:'context only; settlement is CF Benchmarks BRTI'};});
+
+/* ================= scheduler: chunked, deduped, SWR ================= */
+function diDue(f){return f.run&&diNow()>=f.due&&!f.refreshing;}
+async function diRunFactor(f){
+ f.refreshing=true;
+ try{const r=await f.run();
+  f.score=diClampScore(r.score);f.value=r.value;f.detail=r.detail||'';
+  f.status='live';f.at=diNow();f.fails=0;
+  f.due=diNow()+f.ttl*1000;
+ }catch(e){f.fails++;
+  if(f.at){f.status='stale';}else{f.status='unavailable';f.score=0;f.value='—';
+   f.detail='unavailable: '+String(e&&e.message||e)+' — scored 0';}
+  const backoff=Math.min(300,f.ttl)*Math.min(8,2**Math.min(f.fails,3));
+  f.due=diNow()+Math.max(15,backoff)*1000;}
+ f.refreshing=false;DI.ver++;diPersistCache();render();}
+function diTick(force){
+ /* sample venue prices for lead/lag (incremental, capped ring) */
+ if(S.blend&&S.blend.venue_prices){
+  const last=DI.venueHist[DI.venueHist.length-1];
+  if(!last||diNow()-last.t>10000){
+   DI.venueHist.push({t:diNow(),prices:{...S.blend.venue_prices}});
+   if(DI.venueHist.length>120)DI.venueHist.shift();}}
+ diSnapshotAndGrade();
+ const due=DI.factors.filter(f=>f.run&&(force||diDue(f))&&!f.refreshing)
+  .sort((a,b)=>(a.at?1:0)-(b.at?1:0)||a.due-b.due);
+ due.forEach(f=>{if(!DI.queue.includes(f))DI.queue.push(f);});
+ diPump();}
+function diPump(){
+ while(DI.running<3&&DI.queue.length){
+  const f=DI.queue.shift();if(f.refreshing)continue;
+  DI.running++;
+  diRunFactor(f).finally(()=>{DI.running--;
+   /* yield to the browser between chunks so rendering stays fast */
+   if(window.requestIdleCallback)requestIdleCallback(()=>diPump(),{timeout:500});
+   else setTimeout(diPump,0);});}}
+function diPersistCache(){
+ try{const out={};DI.factors.forEach(f=>{if(f.at)out[f.id]={score:f.score,value:f.value,detail:f.detail,at:f.at};});
+  localStorage.setItem('prophet1.diCache',JSON.stringify(out));}catch(e){}}
+function diRestoreCache(){
+ try{const c=JSON.parse(localStorage.getItem('prophet1.diCache')||'{}');
+  DI.factors.forEach(f=>{const s=c[f.id];
+   if(s&&f.run){f.score=diClampScore(s.score);f.value=s.value;f.detail=s.detail;f.at=s.at;
+    f.status='stale';f.due=0;}});}catch(e){}}
+function diRefreshAll(){DI.factors.forEach(f=>{if(f.run)f.due=0;});diTick(true);}
+/* ================= shadow composite + coverage ================= */
+function diComposite(){
+ let num=0,denAll=0,denAvail=0,live=0,stale=0,unavail=0;
+ DI.factors.forEach(f=>{
+  if(f.status==='live')live++;else if(f.status==='stale')stale++;else unavail++;
+  if(!f.directional)return;
+  denAll+=f.weight;
+  if(f.status==='live'||f.status==='stale'){
+   const ageS=f.at?(diNow()-f.at)/1000:0;
+   const decay=Math.exp(-ageS/Math.max(60,f.ttl*4)); /* freshness decay */
+   num+=f.score*f.weight*decay;denAvail+=f.weight*decay;}});
+ const raw=denAll?num/denAll:0;           /* unavailable scored 0 in denominator */
+ const availOnly=denAvail?num/denAvail:0;
+ return{raw,availOnly,shadowUp:1/(1+Math.exp(-2.2*availOnly)),
+  coverage:DI.factors.length?(live+stale)/DI.factors.length*100:0,
+  live,stale,unavail,total:DI.factors.length};}
+/* ================= per-feature Brier shadow evidence =================
+   Snapshot directional factor scores once per window (minute ≥1). Grade only
+   when the canonical server settlement record shows that ticker settled.
+   p(UP)=1/(1+exp(-1.2·score)); unavailable factors are not graded (coverage
+   is tracked separately) so absence never inflates or deflates Brier. */
+function diSnapshotAndGrade(){
+ const ev=DI.evidence;let changed=false;
+ if(S.mkt&&S.mkt.ticker){
+  const open=new Date(S.mkt.open_time).getTime();
+  if(diNow()-open>=60000&&!ev.pending[S.mkt.ticker]){
+   const scores={};
+   DI.factors.forEach(f=>{if(f.directional&&(f.status==='live'||f.status==='stale'))
+    scores[f.id]=f.score;});
+   if(Object.keys(scores).length>=3){
+    ev.pending[S.mkt.ticker]={at:diNow(),scores};changed=true;}}}
+ const settled={};
+ (((S.record||{}).record||{}).recent_calls||[]).forEach(c=>{
+  if(c.ticker&&c.settled)settled[c.ticker]=c.settled;});
+ Object.keys(ev.pending).forEach(ticker=>{
+  const pend=ev.pending[ticker];
+  if(settled[ticker]){
+   const y=settled[ticker]==='UP'?1:0;
+   Object.entries(pend.scores).forEach(([id,score])=>{
+    const p=1/(1+Math.exp(-1.2*score));
+    const a=ev.agg[id]||{n:0,brierSum:0,hits:0};
+    a.n++;a.brierSum+=(p-y)**2;
+    if((score>0&&y===1)||(score<0&&y===0))a.hits++;
+    ev.agg[id]=a;});
+   delete ev.pending[ticker];changed=true;
+  }else if(diNow()-pend.at>7*86400e3){delete ev.pending[ticker];changed=true;}});
+ const keys=Object.keys(ev.pending);
+ if(keys.length>200){keys.slice(0,keys.length-200).forEach(k=>delete ev.pending[k]);changed=true;}
+ if(changed){diSaveEvidence();DI.ver++;}}
+function diEvidenceLine(f){
+ const a=DI.evidence.agg[f.id];
+ if(!f.directional)return'context — not Brier-graded';
+ if(!a||!a.n)return'Brier — · n=0 graded windows';
+ return'Brier '+(a.brierSum/a.n).toFixed(3)+' · n='+a.n+' · hit '+
+  Math.round(100*a.hits/a.n)+'% (0.250 = coin flip)';}
+/* ================= panel rendering ================= */
+function diScoreBar(f){
+ const w=Math.min(50,Math.abs(f.score)*50);
+ const left=f.score>=0?50:50-w;
+ const color=f.status==='unavailable'?'#8b7aa8':f.score>=0?'var(--up)':'var(--down)';
+ return '<span class="dibar" aria-hidden="true"><i style="left:'+left+'%;width:'+w+'%;background:'+color+'"></i></span>';}
+function diStatusBadge(f){
+ if(f.status==='live')return '<span class="badge pass">LIVE</span>';
+ if(f.status==='stale')return '<span class="badge grade">STALE</span>';
+ if(f.status==='pending')return '<span class="badge grade">LOADING</span>';
+ return '<span class="badge fail">UNAVAILABLE · 0</span>';}
+function diQuickHtml(){
+ const c=diComposite();
+ return '<section class="panel" id="diQuick"><h2>Data Intelligence · shadow</h2>'
+  +'<div class="row"><span>Shadow lean (zero model weight)</span><b class="'+(c.availOnly>=0?'up':'down')+'">'
+  +(c.availOnly>=0?'UP':'DOWN')+' '+pct(c.shadowUp*100)+'</b></div>'
+  +'<div class="row"><span>Feed coverage</span><b>'+c.live+' live · '+c.stale+' stale · '
+  +c.unavail+' unavailable / '+c.total+'</b></div>'
+  +'<p class="mut small">Display-only research layer. Unavailable feeds are labeled and scored 0. '
+  +'It never moves the frozen v1.4.1 probability, gate, or record. Full panel in Full view.</p></section>';}
+function diMoreHtml(){
+ const c=diComposite();
+ const top=DI.factors.filter(f=>f.directional&&(f.status==='live'||f.status==='stale'))
+  .sort((a,b)=>Math.abs(b.score*b.weight)-Math.abs(a.score*a.weight)).slice(0,5);
+ return '<section class="panel" id="diMore"><h2>Data Intelligence · shadow (zero weight)</h2>'
+  +tilesHtml([['Shadow P(UP)',pct(c.shadowUp*100),'available-factor composite'],
+    ['Coverage',pct(c.coverage,0),c.live+' live · '+c.stale+' stale · '+c.unavail+' unavailable'],
+    ['Composite (all-factor)',c.raw.toFixed(3),'unavailable scored 0']])
+  +(top.length?top.map(f=>'<div class="row"><span>'+esc(f.label)+'</span><b class="'+
+     (f.score>=0?'up':'down')+'">'+(f.score>=0?'+':'')+f.score.toFixed(2)+' · '+esc(f.value)+'</b></div>').join('')
+    :'<p class="mut small">Feeds loading — unavailable factors score 0, never guessed.</p>')
+  +'<button class="btn ghost" data-density="full" style="margin-top:10px">All factors in Full</button></section>';}
+function diFullHtml(){
+ const c=diComposite();
+ const groups=[...new Set(DI.factors.map(f=>f.group))];
+ let h='<section class="panel" id="f6"><h2>6 · Data Intelligence — shadow / display only</h2>'
+  +'<p class="small mut">Extra Bitcoin feeds at <b>zero model weight</b>: they never move the frozen v1.4.1 '
+  +'probability, the triple gate, or the canonical server settlement record. Public no-key sources only. '
+  +'Anything without a trustworthy public source is labeled UNAVAILABLE and scored exactly 0 — never invented. '
+  +'Stale values are last-good, labeled, and freshness-decayed in the composite. '
+  +'Per-feature Brier evidence is device-local shadow research, graded only against settled results in the '
+  +'canonical record; a factor must earn its way in through the normal evidence gate before it could ever matter.</p>'
+  +tilesHtml([['Shadow P(UP)',pct(c.shadowUp*100),'available factors only'],
+    ['Composite (all-factor)',c.raw.toFixed(3),'unavailable = 0 in denominator'],
+    ['Coverage',pct(c.coverage,0),c.live+' live · '+c.stale+' stale · '+c.unavail+' unavailable / '+c.total],
+    ['Pending Brier windows',String(Object.keys(DI.evidence.pending).length),'snapshot at minute ≥1, graded on settlement']]);
+ groups.forEach(g=>{
+  h+='<h2 style="margin-top:16px">'+esc(g)+'</h2>';
+  DI.factors.filter(f=>f.group===g).forEach(f=>{
+   h+='<div class="dirow"><div class="dihead"><span><b>'+esc(f.label)+'</b> '+diStatusBadge(f)+'</span>'
+    +'<b class="'+(f.score>0?'up':f.score<0?'down':'mut')+'">'+(f.score>0?'+':'')+f.score.toFixed(2)+'</b></div>'
+    +diScoreBar(f)
+    +'<div class="small">'+esc(f.value)+'</div>'
+    +'<div class="small mut">'+esc(f.detail)+'</div>'
+    +'<div class="small mut">Source: '+esc(f.source)+' · updated '+diAge(f.at)+
+    ' · TTL '+f.ttl+'s · weight '+f.weight.toFixed(1)+' · '+esc(diEvidenceLine(f))+'</div></div>';});});
+ h+='<button class="btn ghost" id="diRefresh" style="margin-top:12px">Refresh intelligence feeds</button></section>';
+ return h;}
+function diStart(){
+ if(DI.started)return;DI.started=true;
+ diRestoreCache();diTick(true);
+ setInterval(()=>{if(document.visibilityState==='visible')diTick(false);},4000);}
+
 /* Triple gate display layer (outside frozen parity): PAPER TRADE only when
    ev_positive + conf55_ev_positive + ask_max_plus5_conf55 all pass. */
 function tripleGate(conf,evC,askC,maxC){
@@ -981,6 +1649,7 @@ function quickHtml(L){
    :'<div class="row"><span>Buyers vs sellers</span><b>'+esc(L.flow.label||'unavailable')+'</b></div>')
  +'<div class="row"><span>Yes / No odds</span><b>'+cents(L.market.yes_ask*100)+' / '+cents(L.market.no_ask*100)+'</b></div>'
  +'<p class="mut small">Settlement estimate is a BRTI approximation, not official BRTI. Official CF Benchmarks BRTI via Kalshi settles; a tie settles UP.</p></section>'
+ +diQuickHtml()
  +'<section class="panel"><p style="margin:0"><b>'+esc(recordLine())+'</b></p>'
  +'<p class="mut small">Frozen v1.4.1 · paper only · exact probabilities, honest strength — a ~50% lean is a coin flip, and NO TRADE never means no directional call.</p>'
  +'<button class="btn ghost" data-density="full">Why? Open Full</button></section>';}
@@ -1019,6 +1688,7 @@ function moreHtml(L){
  +'<section class="panel"><h2>4 · Reasoning</h2>'
  +(top.length?top.map(i=>'<div class="row"><span>'+esc(i.name)+'</span><b>'+esc(i.value)+'</b></div>').join(''):'<p class="mut">No supporting evidence clusters yet.</p>')
  +gateChecksHtml(L.gate)+'</section>'
+ +diMoreHtml()
  +'<section class="panel"><h2>5 · Prophecies Fulfilled</h2>'
  +tilesHtml([['Server settlement record',(rec.right==null?'—':rec.right+'R/'+rec.wrong+'W'),pct(rec.win_pct)],
   ['$5 book',signed$(book.pnl_usd),(book.wins==null?'':book.wins+'W–'+book.losses+'L')],
@@ -1053,7 +1723,7 @@ function fullHtml(L){
   disc=(S.record||{}).disciplined_book||{},shadow=(S.record||{}).shadow_looser_prospective||{};
  const variants=shadow.variants||{};
  const variantRows=Object.entries(variants).map(([k,v])=>'<div class="row"><span>'+esc(k)+'</span><b>'+v.trades+' trades · '+v.wins+'W–'+v.losses+'L · '+signed$(v.pnl)+'</b></div>').join('');
- return '<nav class="fullnav" aria-label="Full sections"><a href="#f1">1 Live</a><a href="#f2">2 Market</a><a href="#f3">3 Record</a><a href="#f4">4 Health</a><a href="#f5">5 Rebuild</a></nav>'
+ return '<nav class="fullnav" aria-label="Full sections"><a href="#f1">1 Live</a><a href="#f2">2 Market</a><a href="#f3">3 Record</a><a href="#f4">4 Health</a><a href="#f5">5 Rebuild</a><a href="#f6">6 Intelligence</a></nav>'
  +heroHtml(L)
  +'<section class="panel" id="f1"><h2>1 · Live</h2><div class="two">'
  +'<div><h2>Final Recommendation</h2>'+rowsHtml([['Verdict',L.verdict],['Direction',L.side+' '+pct(L.conf)],
@@ -1088,6 +1758,7 @@ function fullHtml(L){
    ['Hour up-rate',L.session&&L.session.hour_up_rate!=null?pct(L.session.hour_up_rate*100):'—'],
    ['Direction nudge',L.session&&L.session.direction_nudge_applied_points!=null?L.session.direction_nudge_applied_points.toFixed(2)+' pts':'—']])
  +'</section>'
+ +diFullHtml()
  +'<section class="panel" id="f3"><h2>3 · Server settlement record (canonical)</h2>'
  +'<p class="small mut">This headline is the server settlement/canonical lifetime ledger and always updates from the live record feed — it governs over any archive or subset tally, which is secondary and never merged, rewritten or backfilled into it. Accuracy and purchase profitability are separate scoreboards. Historical, walk-forward and live results are never combined.</p>'
  +rowsHtml([['Server settlement accuracy',rec.right==null?'—':rec.right+'R/'+rec.wrong+'W ('+pct(rec.win_pct)+') · evidence '+rec.evidence_windows],
@@ -1137,7 +1808,7 @@ function render(){
  const active=document.activeElement;
  if(active&&(active.tagName==='INPUT'||active.tagName==='SELECT')&&app.contains(active))return;
  const sig=[S.density,L.m.ticker,Math.floor(Date.now()/1000),S.tapeMin,
-  S.record?S.record.generated_at:'',paperTrades().length].join('|');
+  S.record?S.record.generated_at:'',paperTrades().length,DI.ver].join('|');
  if(sig===lastSig)return;lastSig=sig;
  const y=window.scrollY;
  app.innerHTML=S.density==='quick'?quickHtml(L):S.density==='more'?moreHtml(L):fullHtml(L);
@@ -1147,7 +1818,7 @@ function render(){
  if(tm)tm.addEventListener('change',()=>{S.tapeMin=parseInt(tm.value);lastSig='';render();});
  app.querySelectorAll('[data-density]').forEach(b=>b.addEventListener('click',()=>setDensity(b.dataset.density)));
  const rb=document.getElementById('refreshBtn');
- if(rb)rb.addEventListener('click',()=>{pollMarket();pollSpot();pollCandles();pollTape();pollExtras();pollRecord();});
+ if(rb)rb.addEventListener('click',()=>{pollMarket();pollSpot();pollCandles();pollTape();pollExtras();pollRecord();diRefreshAll();});
  const pf=document.getElementById('paperForm');
  if(pf)pf.addEventListener('submit',e=>{e.preventDefault();
   const fd=new FormData(pf),rows=paperTrades();
@@ -1155,6 +1826,8 @@ function render(){
    contracts:parseInt(fd.get('contracts')),at:Date.now()});
   try{localStorage.setItem('prophet1.paperTrades',JSON.stringify(rows));}catch(err){}
   lastSig='';render();});
+ const dr=document.getElementById('diRefresh');
+ if(dr)dr.addEventListener('click',()=>diRefreshAll());
  app.querySelectorAll('[data-delpaper]').forEach(b=>b.addEventListener('click',()=>{
   const rows=paperTrades();rows.splice(parseInt(b.dataset.delpaper),1);
   try{localStorage.setItem('prophet1.paperTrades',JSON.stringify(rows));}catch(err){}
@@ -1169,14 +1842,14 @@ function setDensity(d){
  document.getElementById(id).addEventListener('click',()=>setDensity(['quick','more','full'][i]));});
 try{const d=localStorage.getItem('prophet1.density');if(['quick','more','full'].includes(d))setDensity(d);}catch(e){}
 function visible(){return document.visibilityState==='visible';}
-pollMarket();pollSpot();pollCandles();pollTape();pollExtras();pollRecord();
+pollMarket();pollSpot();pollCandles();pollTape();pollExtras();pollRecord();diStart();
 setInterval(()=>{if(visible())pollSpot();},1000);
 setInterval(()=>{if(visible())render();},250);
 setInterval(()=>{if(visible()){pollCandles();pollExtras();}},15000);
 setInterval(()=>{if(visible())pollTape();},5000);
 setInterval(()=>{if(visible())pollRecord();},5000);
-document.addEventListener('visibilitychange',()=>{if(visible()){pollMarket();pollSpot();pollRecord();render();}});
-window.addEventListener('online',()=>{pollMarket();pollSpot();pollRecord();});
+document.addEventListener('visibilitychange',()=>{if(visible()){pollMarket();pollSpot();pollRecord();diTick(false);render();}});
+window.addEventListener('online',()=>{pollMarket();pollSpot();pollRecord();diTick(true);});
 window.addEventListener('pageshow',()=>{pollMarket();pollSpot();pollRecord();});
 if('serviceWorker' in navigator){navigator.serviceWorker.register('sw.js').catch(()=>{});}
 </script>
