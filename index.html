@@ -115,7 +115,7 @@ footer{color:var(--dim);font-size:12.5px;line-height:1.6;margin-top:18px}
 </nav>
 <main id="app" aria-live="off"><section class="panel hero"><div class="verdict">NO SIGNAL</div><p class="mut">Waiting for the live feed — dashes mean “not in yet,” never a guess.</p></section></main>
 <footer>
-The Prophet 1 · frozen model v1.4.1 · paper only. Target is the exact Kalshi <span class="mono">floor_strike</span>; settlement is official CF Benchmarks BRTI via Kalshi — any BRTI figure here is an approximation, never official. Record from the live public record feed; accuracy and purchase profitability are separate scoreboards, never blended.
+The Prophet 1 · frozen model v1.4.1 · paper only. Target is the exact Kalshi <span class="mono">floor_strike</span>; settlement is official CF Benchmarks BRTI via Kalshi — any BRTI figure here is an approximation, never official. Headline record is the server settlement record (canonical lifetime ledger, always updating from the live record feed); accuracy and purchase profitability are separate scoreboards, never blended. Any archive/subset tally elsewhere is secondary and never merged into the headline.
 </footer>
 </div>
 <script>
@@ -903,11 +903,11 @@ function compute(){
  const reversal=reversalEvaluate(readings);
  return{m,open,close,mins,market,ctx,effSpot,flow,session,r,side,conf,ask,bid,jobs,gate,stale,verdict,readings,reversal,spotAge,now};}
 function recordLine(){
- const d=S.record;if(!d)return'Record loading from live feed…';
+ const d=S.record;if(!d)return'Server settlement record loading from live feed…';
  const r=d.record,b=d.five_dollar_book||{};
  const age=S.recordT?Math.round((Date.now()-S.recordT)/1000):null;
- return'Record '+r.right+'R/'+r.wrong+'W ('+pct(r.win_pct)+') · $5 book '+signed$(b.pnl_usd)
-  +' · evidence '+r.evidence_windows+' graded windows'
+ return'Server settlement record (canonical) '+r.right+'R/'+r.wrong+'W ('+pct(r.win_pct)+') · $5 book '+signed$(b.pnl_usd)
+  +' · evidence '+r.evidence_windows+' graded windows'+(b.pending_trades?' · '+b.pending_trades+' pending':'')
   +(d.generated_at?' · feed '+localTime(d.generated_at,true)+' '+localTz():'')
   +(age!=null&&age>120?' · STALE '+age+'s':'');}
 function gateChecksHtml(gate){
@@ -1020,19 +1020,19 @@ function moreHtml(L){
  +(top.length?top.map(i=>'<div class="row"><span>'+esc(i.name)+'</span><b>'+esc(i.value)+'</b></div>').join(''):'<p class="mut">No supporting evidence clusters yet.</p>')
  +gateChecksHtml(L.gate)+'</section>'
  +'<section class="panel"><h2>5 · Prophecies Fulfilled</h2>'
- +tilesHtml([['Record',(rec.right==null?'—':rec.right+'R/'+rec.wrong+'W'),pct(rec.win_pct)],
+ +tilesHtml([['Server settlement record',(rec.right==null?'—':rec.right+'R/'+rec.wrong+'W'),pct(rec.win_pct)],
   ['$5 book',signed$(book.pnl_usd),(book.wins==null?'':book.wins+'W–'+book.losses+'L')],
   ['Evidence',(rec.evidence_windows==null?'—':rec.evidence_windows+' windows'),'unique graded, checkpoints not independent'],
   ['Brier / ECE',(rec.brier==null?'—':rec.brier.toFixed(3)+' / '+rec.ece.toFixed(3))],
   ['Streak',(rec.current_streak==null?'—':rec.current_streak+' · best '+rec.best_streak)],
-  ['Feed health',S.record?'live record feed':'waiting',recordLine()]])
+  ['Feed health',S.record?'live · canonical':'waiting',recordLine()]])
  +'<button class="btn" data-density="full" style="margin-top:12px">Show full detail</button></section>';}
 function ledgerHtml(){
  const calls=((S.record||{}).record||{}).recent_calls||[];
- if(!calls.length)return '<p class="mut">Ledger loading from live record feed…</p>';
+ if(!calls.length)return '<p class="mut">Ledger loading from server settlement record feed…</p>';
  return '<div class="tscroll"><table><tr><th>Window (your time)</th><th>Call</th><th>Conf</th><th>Entry</th><th>Settled</th><th>Result</th></tr>'
  +calls.slice().reverse().map(c=>'<tr><td>'+esc(c.window_open_at?localTime(c.window_open_at)+' '+localTz():c.window)+'</td><td class="'+String(c.call).toLowerCase()+'">'+esc(c.call)+'</td><td>'+pct(c.confidence_pct)+'</td><td>'+cents(c.entry_cents)+'</td><td>'+esc(c.settled||'—')+'</td><td class="'+(c.result==='WIN'?'up':c.result==='LOSS'?'down':'warn')+'">'+esc(c.result)+'</td></tr>').join('')
- +'</table></div><p class="mut small">Last '+calls.length+' decisive minute-1 calls from the live public record feed. Historical predictions are never rewritten; incomplete windows are flagged, never quietly graded.</p>';}
+ +'</table></div><p class="mut small">Last '+calls.length+' decisive minute-1 calls from the canonical server settlement record feed. Historical predictions are never rewritten; incomplete windows are flagged, never quietly graded.</p>';}
 function paperTrades(){
  try{return JSON.parse(localStorage.getItem('prophet1.paperTrades')||'[]');}catch(e){return[];}}
 function paperHtml(L){
@@ -1042,7 +1042,7 @@ function paperHtml(L){
  +'<input name="price" type="number" min="1" max="99" step="0.1" placeholder="Price ¢" aria-label="Price in cents" required>'
  +'<input name="contracts" type="number" min="1" step="1" value="5" aria-label="Contracts" required>'
  +'<button class="btn" type="submit">Log paper</button></form>'
- +'<p class="mut small">Hypothetical only — no order is placed anywhere. Saved on this device; settles against the official result in the record feed.</p>';
+ +'<p class="mut small">Hypothetical only — no order is placed anywhere. Saved on this device; settles against the official result in the server settlement record.</p>';
  if(rows.length)h+='<div class="tscroll"><table><tr><th>Window</th><th>Side</th><th>Price</th><th>Contracts</th><th>Result</th><th></th></tr>'
   +rows.map((t,i)=>{const s=settled[t.ticker];const res=!s?'PENDING':s===t.side?'WIN':'LOSS';
    return '<tr><td>'+esc(localTime(t.at))+'</td><td>'+esc(t.side)+'</td><td>'+cents(t.price)+'</td><td>'+t.contracts+'</td><td class="'+(res==='WIN'?'up':res==='LOSS'?'down':'warn')+'">'+res+'</td><td><button class="btn ghost" data-delpaper="'+i+'" aria-label="Delete paper trade">✕</button></td></tr>';}).join('')+'</table></div>';
@@ -1060,7 +1060,7 @@ function fullHtml(L){
    ['Ask / max / EV',cents(L.ask?L.ask*100:null)+' / '+cents(L.jobs.max_entry_cents)+' / '+(L.jobs.ev_at_ask_cents==null?'—':L.jobs.ev_at_ask_cents.toFixed(1)+'¢')],
    ['Grade',r.signal_strength.grade+' · '+r.signal_strength.label+' · score '+r.signal_strength.score],
    ['Flip risk',pct(r.flip.flip_risk_pct)]])+gateChecksHtml(L.gate)+'</div>'
- +'<div><h2>$5 Every Trade (no-discipline)</h2>'+rowsHtml([['Record',rec.right==null?'—':rec.right+'R/'+rec.wrong+'W ('+pct(rec.win_pct)+')'],
+ +'<div><h2>$5 Every Trade (no-discipline)</h2>'+rowsHtml([['Server settlement record',rec.right==null?'—':rec.right+'R/'+rec.wrong+'W ('+pct(rec.win_pct)+')'],
    ['$5 book',signed$(book.pnl_usd)],['Settled',book.settled_trades==null?'—':book.settled_trades+' · '+book.wins+'W–'+book.losses+'L'],
    ['Previous window',rec.previous_window||'—']])
  +'<p class="mut small">Every decisive call, kept separate from the disciplined verdict — never blended.</p></div></div>'
@@ -1088,9 +1088,9 @@ function fullHtml(L){
    ['Hour up-rate',L.session&&L.session.hour_up_rate!=null?pct(L.session.hour_up_rate*100):'—'],
    ['Direction nudge',L.session&&L.session.direction_nudge_applied_points!=null?L.session.direction_nudge_applied_points.toFixed(2)+' pts':'—']])
  +'</section>'
- +'<section class="panel" id="f3"><h2>3 · Record</h2>'
- +'<p class="small mut">Accuracy and purchase profitability are separate scoreboards. Historical, walk-forward and live results are never combined.</p>'
- +rowsHtml([['Accuracy',rec.right==null?'—':rec.right+'R/'+rec.wrong+'W ('+pct(rec.win_pct)+') · evidence '+rec.evidence_windows],
+ +'<section class="panel" id="f3"><h2>3 · Server settlement record (canonical)</h2>'
+ +'<p class="small mut">This headline is the server settlement/canonical lifetime ledger and always updates from the live record feed — it governs over any archive or subset tally, which is secondary and never merged, rewritten or backfilled into it. Accuracy and purchase profitability are separate scoreboards. Historical, walk-forward and live results are never combined.</p>'
+ +rowsHtml([['Server settlement accuracy',rec.right==null?'—':rec.right+'R/'+rec.wrong+'W ('+pct(rec.win_pct)+') · evidence '+rec.evidence_windows],
    ['$5 every-trade book',signed$(book.pnl_usd)+' · ROI on spent '+(book.roi_on_spent_pct==null?'—':pct(book.roi_on_spent_pct))],
    ['Triple-gate disciplined book',disc.trades==null?'—':disc.trades+' trades · '+disc.wins+'W–'+disc.losses+'L · '+signed$(disc.pnl_usd)],
    ['Calibration','Brier '+(rec.brier==null?'—':rec.brier.toFixed(3))+' · ECE '+(rec.ece==null?'—':rec.ece.toFixed(3))+' · mean conf '+pct(rec.mean_confidence_pct)],
@@ -1101,7 +1101,7 @@ function fullHtml(L){
  +'<section class="panel" id="f4"><h2>4 · Health</h2>'
  +rowsHtml([['Model','v1.4.1 frozen · Observation Phase'],
    ['Calibration candidate','checkpoint calibration REJECTED at 150 windows — closed, no rescue/modify/promote'],
-   ['Record feed',S.record?'live · generated '+localTime(S.record.generated_at,true)+' '+localTz():'waiting'],
+   ['Server record feed',S.record?'live · canonical · generated '+localTime(S.record.generated_at,true)+' '+localTz():'waiting'],
    ['Spot age',L.spotAge==null?'—':Math.round(L.spotAge)+'s'],
    ['Market age',S.mktT?Math.round((Date.now()-S.mktT)/1000)+'s':'—'],
    ['Venues',S.blend?S.blend.n_venues+' live · spread '+S.blend.venue_spread_bps+' bps':'unavailable'],
